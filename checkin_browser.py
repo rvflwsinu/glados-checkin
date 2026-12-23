@@ -158,80 +158,75 @@ _throttled_log.state = {}
 
 
 def click_turnstile_by_iframe(page):
-    """在页面 DOM 中查找 Cloudflare Turnstile widget 的 iframe，
-    按其边界框点击左侧复选框位置。返回是否点击成功。
-    新版 Points 页 widget 为暗色主题, CV 白块检测永远找不到;
-    widget iframe 在前台 pow 跑完 (~150s) 后才挂载, 需耐心等待。
-    用 JS 读取几何信息: offsetParent 能识别 aria-hidden/零尺寸等隐藏方式。"""
+    """点击 Cloudflare Turnstile widget 左侧复选框。返回是否点击成功。
+    新版 GLaDOS 把 widget 挂在 (可能 closed) shadow DOM 里:
+    CSS 选择器完全看不到 iframe, 但 page.frames 能看到。
+    路径1: CSS 选择器 + JS 几何 (普通挂载)
+    路径2: page.frames + frame_element (shadow DOM 挂载, CDP getFrameOwner)"""
     dbg = []
+    n = 0
+    locs = None
     try:
         locs = page.locator("iframe[src*='challenges.cloudflare.com']")
         n = locs.count()
     except Exception as e:
-        _throttled_log("ts_loc_err",
-                       f"[debug] turnstile iframe locator 异常: "
-                       f"{type(e).__name__}: {str(e)[:100]}")
-        return False
-    if n == 0:
-        try:
-            allsrc = page.locator("iframe").evaluate_all(
-                "els => els.map(e => (e.src || '(no-src)').slice(0, 80))")
-        except Exception as e:
-            allsrc = [f"err:{type(e).__name__}"]
-        _throttled_log("ts_no_iframe",
-                       f"[debug] 无 turnstile iframe; 页面现有 iframe: {allsrc}")
-        return False
-    for i in range(n):
-        try:
-            fr = locs.nth(i)
-            info = fr.evaluate(
-                "e => { const r = e.getBoundingClientRect();"
-                " return {x:r.x, y:r.y, w:r.width, h:r.height,"
-                "         shown: !!e.offsetParent && r.width > 0"
-                "                && r.height > 0}; }")
-            dbg.append(f"[{i}]{info['w']:.0f}x{info['h']:.0f}"
-                       f"@({info['x']:.0f},{info['y']:.0f})"
-                       f"{'shown' if info['shown'] else 'hidden'}")
-            if not info["shown"]:
-                continue
-            bw, bh = info["w"], info["h"]
-            # widget 常见 ~300x65, managed challenge 面板可能更大
-            if 100 <= bw <= 700 and 40 <= bh <= 500:
-                try:
-                    fr.scroll_into_view_if_needed(timeout=3000)
-                    info = fr.evaluate(
-                        "e => { const r = e.getBoundingClientRect();"
-                        " return {x:r.x, y:r.y, w:r.width, h:r.height}; }")
-                    bw, bh = info["w"], info["h"]
-                except Exception:
-                    pass
-                page.mouse.click(info["x"] + 28, info["y"] + bh / 2, delay=80)
-                print(f"[debug] 已按 iframe 边界点击 Turnstile 复选框 "
-                      f"({int(bw)}x{int(bh)})", flush=True)
-                return True
-        except Exception as e:
-            dbg.append(f"[{i}]{type(e).__name__}:{str(e)[:40]}")
-            continue
-    # 策略2: 经 page.frames + frame_element 点击 (与 CSS 选择器互备)
+        dbg.append(f"css_err:{type(e).__name__}")
+    if n and n > 0:
+        for i in range(n):
+            try:
+                fr = locs.nth(i)
+                info = fr.evaluate(
+                    "e => { const r = e.getBoundingClientRect();"
+                    " return {x:r.x, y:r.y, w:r.width, h:r.height,"
+                    "         shown: !!e.offsetParent && r.width > 0"
+                    "                && r.height > 0}; }")
+                dbg.append(f"css[{i}]{info['w']:.0f}x{info['h']:.0f}"
+                           f"{'shown' if info['shown'] else 'hidden'}")
+                if not info["shown"]:
+                    continue
+                bw, bh = info["w"], info["h"]
+                if 100 <= bw <= 700 and 40 <= bh <= 500:
+                    try:
+                        fr.scroll_into_view_if_needed(timeout=3000)
+                        info = fr.evaluate(
+                            "e => { const r = e.getBoundingClientRect();"
+                            " return {x:r.x, y:r.y, w:r.width, h:r.height}; }")
+                        bw, bh = info["w"], info["h"]
+                    except Exception:
+                        pass
+                    page.mouse.click(info["x"] + 28, info["y"] + bh / 2,
+                                     delay=80)
+                    print(f"[debug] 已按 CSS-iframe 边界点击 Turnstile 复选框 "
+                          f"({int(bw)}x{int(bh)})", flush=True)
+                    return True
+            except Exception as e:
+                dbg.append(f"css[{i}]{type(e).__name__}")
+    # 路径2: 经 page.frames + frame_element (shadow DOM 内的 iframe 只能这样拿)
     for fr in page.frames:
         if "challenges.cloudflare.com" not in fr.url:
             continue
         try:
             el = fr.frame_element()
-            box = el.bounding_box()
-            dbg.append(f"frame_el:{box['width']:.0f}x{box['height']:.0f}"
-                       if box else "frame_el:None")
-            if box and box["width"] >= 100 and box["height"] >= 40:
+            box = el.bounding_box() if el else None
+            dbg.append(f"fe={box['width']:.0f}x{box['height']:.0f}"
+                       if box else "fe=None")
+            if box and 100 <= box["width"] <= 700 and 40 <= box["height"] <= 500:
                 page.mouse.click(box["x"] + 28, box["y"] + box["height"] / 2,
                                  delay=80)
                 print(f"[debug] 已按 frame_element 点击 Turnstile 复选框 "
                       f"({int(box['width'])}x{int(box['height'])})", flush=True)
                 return True
         except Exception as e:
-            dbg.append(f"frame_el_err:{type(e).__name__}")
-    if dbg:
-        _throttled_log("ts_iframe_diag",
-                       f"[debug] turnstile iframe 诊断: {'; '.join(dbg)}")
+            dbg.append(f"fe_err:{type(e).__name__}:{str(e)[:50]}")
+    if n == 0:
+        try:
+            allsrc = page.locator("iframe").evaluate_all(
+                "els => els.map(e => (e.src || '(no-src)').slice(0, 60))")
+        except Exception as e:
+            allsrc = [f"err:{type(e).__name__}"]
+        dbg.append(f"all_iframe={allsrc}")
+        dbg.append(f"frames={[f.url[:60] for f in page.frames]}")
+    _throttled_log("ts_diag", f"[debug] turnstile 点击诊断: {'; '.join(dbg)}")
     return False
 
 
