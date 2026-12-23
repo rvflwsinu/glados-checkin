@@ -1,6 +1,8 @@
 # checkin_browser.py — 使用真实浏览器(Playwright)完成 GLaDOS 签到
 # 前端会自动处理 challenge + proof + Cloudflare Turnstile
 import os
+import re
+import sys
 import datetime
 import time
 from playwright.sync_api import sync_playwright
@@ -134,14 +136,76 @@ def find_white_widget_box(page):
     return None
 
 
+def click_turnstile_by_iframe(page):
+    """在页面 DOM 中查找 Cloudflare Turnstile widget 的 iframe，
+    按其边界框点击左侧复选框位置。返回是否点击成功。
+    新版 Points 页为暗色主题, CV 白块检测会失效, 此策略最可靠。"""
+    try:
+        locs = page.locator("iframe[src*='challenges.cloudflare.com']")
+        n = locs.count()
+    except Exception:
+        return False
+    for i in range(n):
+        try:
+            fr = locs.nth(i)
+            if not fr.is_visible():
+                continue
+            box = fr.bounding_box()
+            if not box:
+                continue
+            bw, bh = box["width"], box["height"]
+            # widget 常见 ~300x65, managed challenge 面板可能更大
+            if 100 <= bw <= 700 and 40 <= bh <= 500:
+                page.mouse.click(box["x"] + 28, box["y"] + bh / 2, delay=80)
+                print(f"[debug] 已按 iframe 边界点击 Turnstile 复选框 "
+                      f"({int(bw)}x{int(bh)})", flush=True)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+CHECKIN_BUTTON_RES = [
+    re.compile(r"^\s*(签到|簽到)\s*$", re.I),
+    re.compile(r"check[\s-]?in|punch|verification required|验证|打卡", re.I),
+]
+
+
+def find_checkin_button(page):
+    """查找签到/验证按钮。GLaDOS 2025-11 改版后 Points 页按钮为
+    \"Verification required\", 验证通过后可能变为签到/打卡文案。"""
+    for rx in CHECKIN_BUTTON_RES:
+        try:
+            loc = page.get_by_role("button", name=rx)
+            if loc.count() > 0:
+                return loc.first
+        except Exception:
+            pass
+    try:
+        loc = page.locator(
+            "button:has-text('签到'), button:has-text('Checkin'), "
+            "button:has-text('Verification required'), button:has-text('验证')"
+        )
+        if loc.count() > 0:
+            return loc.first
+    except Exception:
+        pass
+    return None
+
+
 def click_turnstile_checkbox(page, timeout_s=25):
     """检测 Turnstile 交互式复选框并点击。返回是否点击成功。
-    策略: 1) CV 定位白色 widget 框并坐标点击(最可靠)
-          2) 在嵌套 iframe 中找 input[type=checkbox]"""
+    策略: 1) 主页 DOM 中 widget iframe 边界框坐标点击(最可靠)
+          2) CV 定位白色 widget 框坐标点击
+          3) 在嵌套 iframe 中找 input[type=checkbox]"""
     deadline = time.time() + timeout_s
     clicked = False
     while time.time() < deadline and not clicked:
-        # 策略1: CV 坐标定位
+        # 策略1: widget iframe 边界框定位
+        if click_turnstile_by_iframe(page):
+            clicked = True
+            break
+        # 策略2: CV 坐标定位
         pt = find_white_widget_box(page)
         if pt:
             page.mouse.click(pt[0], pt[1], delay=80)
@@ -197,12 +261,14 @@ def checkin_one(email, cookie, user_agent):
 
         def on_response(response):
             url = response.url
-            if url.endswith("/api/user/checkin/challenge"):
+            if ("/api/user/checkin/challenge" in url
+                    or "/api/user/punch/challenge" in url):
                 try:
                     challenge_info.update(response.json())
                 except Exception:
                     pass
-            elif "/api/user/checkin" in url and "challenge" not in url:
+            elif (("/api/user/checkin" in url or "/api/user/punch" in url)
+                  and "challenge" not in url):
                 try:
                     checkin_results.append(response.json())
                 except Exception:
@@ -210,7 +276,8 @@ def checkin_one(email, cookie, user_agent):
 
         def on_request(request):
             url = request.url
-            if "/api/user/checkin" in url and "challenge" not in url:
+            if (("/api/user/checkin" in url or "/api/user/punch" in url)
+                    and "challenge" not in url):
                 try:
                     import json as _json
                     body = _json.loads(request.post_data or "{}")
@@ -236,35 +303,35 @@ def checkin_one(email, cookie, user_agent):
             browser.close()
             return f"<b>{email}</b>: 打开页面失败 ❌"
 
+        ts_needed = bool(challenge_info.get("turnstile"))
         if challenge_info:
-            need_ts = bool(challenge_info.get("turnstile"))
             print(f"[debug] challenge code={challenge_info.get('code')}, "
-                  f"turnstile={'需要' if need_ts else '不需要'}")
-            if need_ts:
-                # 该 IP 被判为高风险时, Cloudflare 需要交互验证。
-                # 实测复选框约 90-120s 才出现(先跑长时间后台验证);
-                # 挑战 nonce ttl=300s, 需在 5 分钟内完成。
-                print("[debug] 等待 Turnstile 复选框出现(最多150s)...")
-                t0 = time.time()
-                if click_turnstile_checkbox(page, timeout_s=150):
-                    print(f"[debug] 复选框于 {int(time.time()-t0)}s 时出现，"
-                          "等待令牌验证完成 (15s)...")
-                    page.wait_for_timeout(15000)
-                else:
-                    print("[debug] 150s 内复选框未出现，将直接点击签到")
+                  f"turnstile={'需要' if ts_needed else '不需要'}")
+        if not ts_needed:
+            # 新版前端可能不再调用旧 challenge 接口; 直接探测页面上的 widget
+            try:
+                if page.locator(
+                        "iframe[src*='challenges.cloudflare.com']").count() > 0:
+                    ts_needed = True
+                    print("[debug] challenge 接口未捕获, "
+                          "但页面存在 Turnstile widget, 按需要验证处理")
+            except Exception:
+                pass
+        if ts_needed:
+            # 该 IP 被判为高风险时, Cloudflare 需要交互验证。
+            # 实测复选框约 90-120s 才出现(先跑长时间后台验证);
+            # 挑战 nonce ttl=300s, 需在 5 分钟内完成。
+            print("[debug] 等待 Turnstile 复选框出现(最多150s)...")
+            t0 = time.time()
+            if click_turnstile_checkbox(page, timeout_s=150):
+                print(f"[debug] 复选框于 {int(time.time()-t0)}s 时出现，"
+                      "等待令牌验证完成 (15s)...")
+                page.wait_for_timeout(15000)
+            else:
+                print("[debug] 150s 内复选框未出现，将直接点击签到")
 
-        # 找签到按钮
-        btn = None
-        for name in ["签到", "Checkin", "簽到"]:
-            loc = page.get_by_role("button", name=name)
-            if loc.count() > 0:
-                btn = loc.first
-                break
-        if btn is None:
-            loc = page.locator("button:has-text('签到'), button:has-text('Checkin')")
-            if loc.count() > 0:
-                btn = loc.first
-
+        # 找签到/验证按钮 (新版 Points 页为 "Verification required")
+        btn = find_checkin_button(page)
         if btn is None:
             print("未找到签到按钮，可能是 cookie 失效或页面结构变化")
             print(f"[debug] 页面标题: {page.title()}")
@@ -273,27 +340,53 @@ def checkin_one(email, cookie, user_agent):
             return f"<b>{email}</b>: 未找到签到按钮（cookie 可能失效）❌"
 
         try:
-            if not btn.is_visible() or not btn.is_enabled():
-                print("签到按钮不可点击，可能今日已完成")
-                browser.close()
-                return f"<b>{email}</b>: 今日已签到 ✅"
-            btn.click(timeout=10000)
-        except Exception as e:
-            print(f"点击签到按钮失败: {e}")
-            page.screenshot(path=f"debug-{email}.png", full_page=True)
-            browser.close()
-            return f"<b>{email}</b>: 点击签到按钮失败 ❌"
+            btn.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        clicked_text = None
+        for attempt in range(6):
+            try:
+                if btn.is_visible() and btn.is_enabled():
+                    clicked_text = (btn.inner_text() or "").strip()
+                    btn.click(timeout=10000)
+                    print(f"[debug] 已点击按钮: {clicked_text[:40]!r}")
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(5000)
+        if clicked_text is None:
+            print("[warn] 签到按钮持续不可点击，可能今日已完成或验证未通过，"
+                  "继续等待 API 结果")
 
         # 等待签到 API 返回；期间若出现 Turnstile 复选框则立即点击。
         # 前端在需要交互时最多等待 90s 才提交。
+        # 验证通过后按钮文字/状态可能变化，检测到变化时补充点击。
         deadline = time.time() + 100
-        ts_clicked = False
+        ts_clicked = not ts_needed
+        next_btn_scan = time.time() + 8
+        clicked_after_ts = False
         while time.time() < deadline and not checkin_results:
-            if not ts_clicked and challenge_info.get("turnstile"):
+            if not ts_clicked:
                 if click_turnstile_checkbox(page, timeout_s=3):
                     ts_clicked = True
+            if time.time() >= next_btn_scan:
+                next_btn_scan = time.time() + 8
+                try:
+                    b2 = find_checkin_button(page)
+                    if b2 is not None and b2.is_visible() and b2.is_enabled():
+                        txt = (b2.inner_text() or "").strip()
+                        if txt and txt != clicked_text:
+                            b2.click(timeout=3000)
+                            print(f"[debug] 按钮文字变化，补充点击: {txt[:40]!r}")
+                            clicked_text = txt
+                        elif ts_clicked and not clicked_after_ts:
+                            b2.click(timeout=3000)
+                            clicked_after_ts = True
+                            print(f"[debug] 验证通过后补充点击: {txt[:40]!r}")
+                except Exception:
+                    pass
             page.wait_for_timeout(500)
-        if not ts_clicked and challenge_info.get("turnstile"):
+        if not ts_clicked:
             print("[debug] 等待期间未点击到 Turnstile 复选框")
 
         # 多等一会儿让结算消息渲染
@@ -355,7 +448,8 @@ def main():
 
     user_agent = os.getenv("GLADOS_UA") or None  # 默认在浏览器启动后按 macOS 构造
     retry_markers = ("Automated check-in", "Cloudflare verification failed",
-                     "未获取到签到结果", "点击签到按钮失败", "打开页面失败")
+                     "未获取到签到结果", "点击签到按钮失败", "打开页面失败",
+                     "未找到签到按钮")
     results = []
     for email, cookie in accounts:
         r = checkin_one(email, cookie, user_agent)
@@ -366,6 +460,13 @@ def main():
         results.append(r)
 
     send_telegram(results, os.getenv("TG_BOT_TOKEN"), os.getenv("TG_CHAT_ID"))
+
+    # 任一账号失败则以非零码退出, 让 workflow 显示失败, 避免静默漏签
+    failed = [r for r in results
+              if any(m in r for m in ("❌", "🤖", "❓"))]
+    if failed:
+        print(f"共 {len(failed)}/{len(results)} 个账号签到失败")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
