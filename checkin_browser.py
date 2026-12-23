@@ -273,9 +273,10 @@ def checkin_one(email, cookie, user_agent):
             timezone_id="Asia/Shanghai",
             viewport={"width": 1366, "height": 900},
         )
-        # 隐藏 webdriver 标记
+        # 隐藏 webdriver 标记, 并统一平台指纹与登录设备 (Mac) 一致
         context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            "Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'});"
         )
         context.add_cookies(parse_cookies(cookie))
         page = context.new_page()

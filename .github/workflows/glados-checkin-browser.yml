@@ -6,13 +6,35 @@ on:
     # UTC 1:30 = 北京时间 9:30
     - cron: '30 1 * * *'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: '运行环境 (macOS 排队超 15 分钟会被取消, 可选 Linux 验证)'
+        required: true
+        default: 'macos-latest'
+        type: choice
+        options:
+          - macos-latest
+          - ubuntu-latest
 
 jobs:
   checkin:
     name: 浏览器签到
     # macOS runner: navigator.platform 为 MacIntel，与登录设备的 UA 一致，
-    # 避免 device-mismatch / Turnstile 指纹不一致
-    runs-on: macos-latest
+    # 避免 device-mismatch / Turnstile 指纹不一致。
+    # macOS 池容量小, 高峰期排队超 15 分钟会被 GitHub 取消;
+    # 手动触发时可切 ubuntu-latest 应急 (指纹一致性略降, 但 xvfb 下仍 headed 运行)
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    timeout-minutes: 30
+    env:
+      GLADOS_EMAIL_1: ${{ secrets.GLADOS_EMAIL_1 }}
+      GLADOS_COOKIE_1: ${{ secrets.GLADOS_COOKIE_1 }}
+      GLADOS_EMAIL_2: ${{ secrets.GLADOS_EMAIL_2 }}
+      GLADOS_COOKIE_2: ${{ secrets.GLADOS_COOKIE_2 }}
+      GLADOS_EMAIL_3: ${{ secrets.GLADOS_EMAIL_3 }}
+      GLADOS_COOKIE_3: ${{ secrets.GLADOS_COOKIE_3 }}
+      GLADOS_UA: ${{ secrets.GLADOS_UA }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -27,17 +49,17 @@ jobs:
           pip install playwright pillow
           playwright install --with-deps chromium
 
-      - name: 执行浏览器签到
-        env:
-          GLADOS_EMAIL_1: ${{ secrets.GLADOS_EMAIL_1 }}
-          GLADOS_COOKIE_1: ${{ secrets.GLADOS_COOKIE_1 }}
-          GLADOS_EMAIL_2: ${{ secrets.GLADOS_EMAIL_2 }}
-          GLADOS_COOKIE_2: ${{ secrets.GLADOS_COOKIE_2 }}
-          GLADOS_EMAIL_3: ${{ secrets.GLADOS_EMAIL_3 }}
-          GLADOS_COOKIE_3: ${{ secrets.GLADOS_COOKIE_3 }}
-          GLADOS_UA: ${{ secrets.GLADOS_UA }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - name: 安装 xvfb (Linux headed 模式需要)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: 执行浏览器签到 (Linux)
+        if: runner.os == 'Linux'
+        # headed 模式运行，降低被 Turnstile 识别的概率
+        run: xvfb-run -a python checkin_browser.py
+
+      - name: 执行浏览器签到 (macOS)
+        if: runner.os != 'Linux'
         # headed 模式运行，降低被 Turnstile 识别的概率
         run: python checkin_browser.py
 
