@@ -71,6 +71,16 @@ def _dump_turnstile_debug(page):
                     pass
         except Exception:
             pass
+    # CSS 选择器视角: 与 page.frames 对比, 排查选择器失配
+    try:
+        n = page.locator("iframe[src*='challenges.cloudflare.com']").count()
+        print(f"[debug] turnstile iframe CSS 匹配数: {n}")
+        allsrc = page.locator("iframe").evaluate_all(
+            "els => els.map(e => (e.src || '(no-src)').slice(0, 90))")
+        for s in allsrc:
+            print(f"  iframe src: {s}")
+    except Exception as e:
+        print(f"[debug] iframe 枚举异常: {type(e).__name__}: {str(e)[:80]}")
     try:
         page.screenshot(path="debug-turnstile-state.png")
         print("[debug] 已保存 debug-turnstile-state.png")
@@ -136,17 +146,41 @@ def find_white_widget_box(page):
     return None
 
 
+def _throttled_log(key, msg, interval=30):
+    """节流打印, 避免刷屏"""
+    now = time.time()
+    if now - _throttled_log.state.get(key, 0) >= interval:
+        _throttled_log.state[key] = now
+        print(msg, flush=True)
+
+
+_throttled_log.state = {}
+
+
 def click_turnstile_by_iframe(page):
     """在页面 DOM 中查找 Cloudflare Turnstile widget 的 iframe，
     按其边界框点击左侧复选框位置。返回是否点击成功。
-    新版 Points 页为暗色主题, CV 白块检测会失效, 此策略最可靠。
+    新版 Points 页 widget 为暗色主题, CV 白块检测永远找不到;
+    widget iframe 在前台 pow 跑完 (~150s) 后才挂载, 需耐心等待。
     用 JS 读取几何信息: offsetParent 能识别 aria-hidden/零尺寸等隐藏方式。"""
+    dbg = []
     try:
         locs = page.locator("iframe[src*='challenges.cloudflare.com']")
         n = locs.count()
-    except Exception:
+    except Exception as e:
+        _throttled_log("ts_loc_err",
+                       f"[debug] turnstile iframe locator 异常: "
+                       f"{type(e).__name__}: {str(e)[:100]}")
         return False
-    dbg = []
+    if n == 0:
+        try:
+            allsrc = page.locator("iframe").evaluate_all(
+                "els => els.map(e => (e.src || '(no-src)').slice(0, 80))")
+        except Exception as e:
+            allsrc = [f"err:{type(e).__name__}"]
+        _throttled_log("ts_no_iframe",
+                       f"[debug] 无 turnstile iframe; 页面现有 iframe: {allsrc}")
+        return False
     for i in range(n):
         try:
             fr = locs.nth(i)
@@ -176,13 +210,28 @@ def click_turnstile_by_iframe(page):
                       f"({int(bw)}x{int(bh)})", flush=True)
                 return True
         except Exception as e:
-            dbg.append(f"[{i}]err:{type(e).__name__}")
+            dbg.append(f"[{i}]{type(e).__name__}:{str(e)[:40]}")
             continue
-    # 没有可点击的 widget, 节流打印诊断便于排查
-    if dbg and (not hasattr(click_turnstile_by_iframe, "_last_dbg")
-                or time.time() - click_turnstile_by_iframe._last_dbg > 30):
-        click_turnstile_by_iframe._last_dbg = time.time()
-        print(f"[debug] turnstile iframe 诊断: {'; '.join(dbg)}", flush=True)
+    # 策略2: 经 page.frames + frame_element 点击 (与 CSS 选择器互备)
+    for fr in page.frames:
+        if "challenges.cloudflare.com" not in fr.url:
+            continue
+        try:
+            el = fr.frame_element()
+            box = el.bounding_box()
+            dbg.append(f"frame_el:{box['width']:.0f}x{box['height']:.0f}"
+                       if box else "frame_el:None")
+            if box and box["width"] >= 100 and box["height"] >= 40:
+                page.mouse.click(box["x"] + 28, box["y"] + box["height"] / 2,
+                                 delay=80)
+                print(f"[debug] 已按 frame_element 点击 Turnstile 复选框 "
+                      f"({int(box['width'])}x{int(box['height'])})", flush=True)
+                return True
+        except Exception as e:
+            dbg.append(f"frame_el_err:{type(e).__name__}")
+    if dbg:
+        _throttled_log("ts_iframe_diag",
+                       f"[debug] turnstile iframe 诊断: {'; '.join(dbg)}")
     return False
 
 
@@ -383,16 +432,16 @@ def checkin_one(email, cookie, user_agent):
 
         if ts_needed:
             # 该 IP 被判为高风险时, Cloudflare 需要交互验证。
-            # 实测复选框约 90-120s 才出现(先跑长时间后台验证);
-            # 挑战 nonce ttl=300s, 需在 5 分钟内完成。
-            print("[debug] 等待 Turnstile 复选框出现(最多150s)...")
+            # 前台 pow 约 150s 后 widget 才挂载; 挑战 nonce ttl=300s。
+            # 预算 240s: 大部分时间花在等 widget 挂载。
+            print("[debug] 等待 Turnstile 复选框出现(最多240s)...")
             t0 = time.time()
-            if click_turnstile_checkbox(page, timeout_s=150):
+            if click_turnstile_checkbox(page, timeout_s=240):
                 print(f"[debug] 复选框于 {int(time.time()-t0)}s 时出现，"
                       "等待令牌验证完成 (15s)...")
                 page.wait_for_timeout(15000)
             else:
-                print("[debug] 150s 内复选框未出现，将直接点击签到")
+                print("[debug] 240s 内复选框未出现，将直接点击签到")
                 _dump_turnstile_debug(page)
 
         # 主点击: 优先常规点击, is_enabled=False 时也用裸鼠标点击兜底
