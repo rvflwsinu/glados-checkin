@@ -142,27 +142,92 @@ def click_retry_button(page):
     return False
 
 
+def _verification_error_snippet(page):
+    """提取页面中与验证失败相关的可见文本, 用于判别错误类型"""
+    try:
+        txt = page.locator("body").inner_text()
+        lines = [l.strip() for l in txt.splitlines()
+                 if re.search(r"verif|验证|human|fail|load|block|retry|重试",
+                              l, re.I)]
+        return " | ".join(lines[:4])[:200]
+    except Exception:
+        return ""
+
+
 def drive_turnstile(page, budget_s):
-    """轮询驱动 Turnstile: 错误态点 Retry 重置, 交互态(像素门控)点复选框。
-    返回是否成功点到复选框。过早点击会把 widget 点崩(报加载失败)。"""
+    """轮询驱动 Turnstile。
+
+    观测: GLaDOS 前端在 widget 挂载 ~15s 后未拿到令牌就会显示
+    'Human verification failed to load' + Retry (疑似前端超时)。
+    GitHub runner IP 的 pow 需要 90-240s, 远超该超时。
+    策略: 不主动点复选框(早点点崩), 出错就 Retry 让 pow 跨挂载累计,
+    存活超过 18s 的挂载说明 pow 已完成, 此时才点复选框。"""
     t0 = time.time()
-    next_widget_try = t0 + 8   # 给 widget 初始化时间
     next_retry_scan = t0 + 5
+    mount_time = None
     clicked = False
     while time.time() - t0 < budget_s:
         now = time.time()
+        box = find_turnstile_box(page)
+        if box is not None and mount_time is None:
+            mount_time = now
+            print(f"[debug] widget 已挂载 ({box['width']:.0f}x"
+                  f"{box['height']:.0f})", flush=True)
         if now >= next_retry_scan:
-            next_retry_scan = now + 5
+            next_retry_scan = now + 3
             if click_retry_button(page):
-                print("[debug] 验证组件加载失败, 已点击 Retry 重置", flush=True)
-                next_widget_try = now + 10
-                clicked = False
-        if not clicked and now >= next_widget_try:
-            next_widget_try = now + 4
-            if click_turnstile_by_iframe(page):
+                snippet = _verification_error_snippet(page)
+                print(f"[debug] 验证出错, 已 Retry 重置"
+                      f"{' | ' + snippet if snippet else ''}", flush=True)
+                mount_time = None
+                continue
+        if (box is not None and not clicked and mount_time is not None
+                and now - mount_time > 18):
+            bright = widget_looks_interactive(page, box)
+            if bright >= TS_BRIGHT_THRESHOLD:
+                page.mouse.click(box["x"] + 28, box["y"] + box["height"] / 2,
+                                 delay=80)
+                print(f"[debug] 挂载存活>18s, 已点击复选框 "
+                      f"(bright={bright})", flush=True)
                 clicked = True
         page.wait_for_timeout(1000)
     return clicked
+
+
+def find_turnstile_box(page):
+    """返回可见 turnstile widget 的几何框 (CSS 或 frame_element 两条路径),
+    未找到/隐藏返回 None。"""
+    try:
+        locs = page.locator("iframe[src*='challenges.cloudflare.com']")
+        n = locs.count()
+        for i in range(n):
+            try:
+                fr = locs.nth(i)
+                info = fr.evaluate(
+                    "e => { const r = e.getBoundingClientRect();"
+                    " return {x:r.x, y:r.y, w:r.width, h:r.height,"
+                    "         shown: !!e.offsetParent && r.width > 0"
+                    "                && r.height > 0}; }")
+                if info["shown"] and 100 <= info["w"] <= 700 \
+                        and 40 <= info["h"] <= 500:
+                    return {"x": info["x"], "y": info["y"],
+                            "width": info["w"], "height": info["h"]}
+            except Exception:
+                continue
+    except Exception:
+        pass
+    for fr in page.frames:
+        if "challenges.cloudflare.com" not in fr.url:
+            continue
+        try:
+            el = fr.frame_element()
+            box = el.bounding_box() if el else None
+            if box and 100 <= box["width"] <= 700 \
+                    and 40 <= box["height"] <= 500:
+                return box
+        except Exception:
+            continue
+    return None
 
 
 def click_turnstile_by_iframe(page):
@@ -432,23 +497,16 @@ def checkin_one(email, cookie, user_agent):
             print("[warn] 签到按钮持续不可点击，可能今日已完成或验证未通过，"
                   "继续等待 API 结果")
 
-        # 等待签到 API 返回; 期间持续: Retry 重置 / widget 补点(像素门控) /
-        # 按钮周期补点。pow 完成可能很晚, 预算给到 200s。
+        # 等待签到 API 返回; 期间持续 Retry 重置(让 pow 累计) + 按钮周期补点。
         deadline = time.time() + 200
-        ts_clicked = not ts_needed
         next_btn_click = 0
         next_retry_scan = time.time() + 5
         while time.time() < deadline and not checkin_results:
             now = time.time()
-            if not ts_clicked:
-                if click_turnstile_checkbox(page, timeout_s=3):
-                    ts_clicked = True
             if now >= next_retry_scan:
                 next_retry_scan = now + 5
                 if click_retry_button(page):
-                    print("[debug] 等待中: 验证组件报错, 已 Retry 重置",
-                          flush=True)
-                    ts_clicked = False
+                    print("[debug] 等待中: 验证出错, 已 Retry 重置", flush=True)
             if now >= next_btn_click:
                 next_btn_click = now + 20
                 try:
@@ -466,8 +524,6 @@ def checkin_one(email, cookie, user_agent):
                 except Exception:
                     pass
             page.wait_for_timeout(500)
-        if not ts_clicked and ts_needed:
-            print("[debug] 等待期间未点击到 Turnstile 复选框")
 
         # 多等一会儿让结算消息渲染
         page.wait_for_timeout(2000)
