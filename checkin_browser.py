@@ -180,16 +180,22 @@ def drive_turnstile(page, budget_s):
                 print(f"[debug] 验证出错, 已 Retry 重置"
                       f"{' | ' + snippet if snippet else ''}", flush=True)
                 mount_time = None
+                clicked = False
                 continue
-        if (box is not None and not clicked and mount_time is not None
+        if (not clicked and mount_time is not None
                 and now - mount_time > 18):
-            bright = widget_looks_interactive(page, box)
-            if bright >= TS_BRIGHT_THRESHOLD:
-                page.mouse.click(box["x"] + 28, box["y"] + box["height"] / 2,
-                                 delay=80)
-                print(f"[debug] 挂载存活>18s, 已点击复选框 "
-                      f"(bright={bright})", flush=True)
-                clicked = True
+            # 挂载已存活>18s (pow 完成), 尝试点复选框;
+            # box 探测会抖动, 故点击时不依赖外层 box
+            box2 = box if box is not None else find_turnstile_box(page)
+            if box2 is not None:
+                bright = widget_looks_interactive(page, box2)
+                if bright >= TS_BRIGHT_THRESHOLD:
+                    page.mouse.click(box2["x"] + 28,
+                                     box2["y"] + box2["height"] / 2,
+                                     delay=80)
+                    print(f"[debug] 挂载存活>18s, 已点击复选框 "
+                          f"(bright={bright})", flush=True)
+                    clicked = True
         page.wait_for_timeout(1000)
     return clicked
 
