@@ -88,64 +88,6 @@ def _dump_turnstile_debug(page):
         pass
 
 
-def find_white_widget_box(page):
-    """截图并寻找 Turnstile 白底 widget 框 (暗色页面中唯一大块白色区域)。
-    返回 (cx, cy) 复选框中心点(页面CSS坐标) 或 None。"""
-    try:
-        from PIL import Image
-        import io
-        png = page.screenshot(full_page=False)
-        img = Image.open(io.BytesIO(png)).convert("RGB")
-        w, h = img.size
-        px = img.load()
-        # 白色掩码 (widget 背景 ~ #fafafa)
-        mask = set()
-        step = 2  # 降采样加速
-        for y in range(0, h, step):
-            for x in range(0, w, step):
-                r, g, b = px[x, y]
-                # widget 背景 ~ #fafafa; "Done for today" 按钮偏灰(<=236), 排除
-                if r > 240 and g > 240 and b > 238:
-                    mask.add((x // step, y // step))
-        if not mask:
-            return None
-        # 最大连通块 (4连通 BFS)
-        best = None
-        seen = set()
-        for p in list(mask):
-            if p in seen:
-                continue
-            stack = [p]
-            seen.add(p)
-            comp = []
-            while stack:
-                c = stack.pop()
-                comp.append(c)
-                cx, cy = c
-                for n in ((cx+1, cy), (cx-1, cy), (cx, cy+1), (cx, cy-1)):
-                    if n in mask and n not in seen:
-                        seen.add(n)
-                        stack.append(n)
-            if best is None or len(comp) > len(best):
-                best = comp
-        xs = [c[0] for c in best]
-        ys = [c[1] for c in best]
-        bw = (max(xs) - min(xs) + 1) * step
-        bh = (max(ys) - min(ys) + 1) * step
-        # Turnstile 交互框约 300x65; 放宽以覆盖收起态
-        if 120 <= bw <= 450 and 35 <= bh <= 120:
-            x0, y0 = min(xs) * step, min(ys) * step
-            print(f"[debug] CV定位到 widget 白框 {bw}x{bh} @({x0},{y0})", flush=True)
-            return x0 + 26, y0 + bh / 2
-        if not hasattr(find_white_widget_box, "_last_warn") or \
-                time.time() - find_white_widget_box._last_warn > 20:
-            find_white_widget_box._last_warn = time.time()
-            print(f"[debug] CV最大白块 {bw}x{bh} 不符合 widget 尺寸", flush=True)
-    except Exception as e:
-        print(f"[debug] CV定位异常: {e}", flush=True)
-    return None
-
-
 def _throttled_log(key, msg, interval=30):
     """节流打印, 避免刷屏"""
     now = time.time()
@@ -155,6 +97,72 @@ def _throttled_log(key, msg, interval=30):
 
 
 _throttled_log.state = {}
+
+
+TS_BRIGHT_THRESHOLD = 120  # 交互态 widget 亮像素(>170)远超加载态
+
+
+def widget_looks_interactive(page, box):
+    """截图裁剪 widget 区域统计亮像素(min(r,g,b)>170)。
+    交互态(复选框边框+验证文字)约 1000+, 加载/错误态趋近于 0。
+    截图失败返回 -1。"""
+    try:
+        from PIL import Image
+        import io
+        png = page.screenshot(full_page=False)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        px = img.load()
+        x0, y0 = int(box["x"]), int(box["y"])
+        x1, y1 = x0 + int(box["width"]), y0 + int(box["height"])
+        bright = 0
+        for y in range(max(0, y0), min(img.height, y1)):
+            for x in range(max(0, x0), min(img.width, x1)):
+                r, g, b = px[x, y]
+                if r > 170 and g > 170 and b > 170:
+                    bright += 1
+        return bright
+    except Exception:
+        return -1
+
+
+RETRY_BUTTON_RE = re.compile(r"^\s*(retry|重试)\s*$", re.I)
+
+
+def click_retry_button(page):
+    """GLaDOS 在 widget 加载失败时显示 Retry/重试 按钮, 点击重置验证组件"""
+    try:
+        loc = page.get_by_role("button", name=RETRY_BUTTON_RE)
+        if loc.count() > 0:
+            b = loc.first
+            if b.is_visible():
+                b.click(timeout=3000)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def drive_turnstile(page, budget_s):
+    """轮询驱动 Turnstile: 错误态点 Retry 重置, 交互态(像素门控)点复选框。
+    返回是否成功点到复选框。过早点击会把 widget 点崩(报加载失败)。"""
+    t0 = time.time()
+    next_widget_try = t0 + 8   # 给 widget 初始化时间
+    next_retry_scan = t0 + 5
+    clicked = False
+    while time.time() - t0 < budget_s:
+        now = time.time()
+        if now >= next_retry_scan:
+            next_retry_scan = now + 5
+            if click_retry_button(page):
+                print("[debug] 验证组件加载失败, 已点击 Retry 重置", flush=True)
+                next_widget_try = now + 10
+                clicked = False
+        if not clicked and now >= next_widget_try:
+            next_widget_try = now + 4
+            if click_turnstile_by_iframe(page):
+                clicked = True
+        page.wait_for_timeout(1000)
+    return clicked
 
 
 def click_turnstile_by_iframe(page):
@@ -194,10 +202,16 @@ def click_turnstile_by_iframe(page):
                         bw, bh = info["w"], info["h"]
                     except Exception:
                         pass
+                    bright = widget_looks_interactive(
+                        page, {"x": info["x"], "y": info["y"],
+                               "width": bw, "height": bh})
+                    dbg.append(f"bright={bright}")
+                    if bright < TS_BRIGHT_THRESHOLD:
+                        continue
                     page.mouse.click(info["x"] + 28, info["y"] + bh / 2,
                                      delay=80)
                     print(f"[debug] 已按 CSS-iframe 边界点击 Turnstile 复选框 "
-                          f"({int(bw)}x{int(bh)})", flush=True)
+                          f"({int(bw)}x{int(bh)}, bright={bright})", flush=True)
                     return True
             except Exception as e:
                 dbg.append(f"css[{i}]{type(e).__name__}")
@@ -211,10 +225,15 @@ def click_turnstile_by_iframe(page):
             dbg.append(f"fe={box['width']:.0f}x{box['height']:.0f}"
                        if box else "fe=None")
             if box and 100 <= box["width"] <= 700 and 40 <= box["height"] <= 500:
+                bright = widget_looks_interactive(page, box)
+                dbg.append(f"bright={bright}")
+                if bright < TS_BRIGHT_THRESHOLD:
+                    continue
                 page.mouse.click(box["x"] + 28, box["y"] + box["height"] / 2,
                                  delay=80)
                 print(f"[debug] 已按 frame_element 点击 Turnstile 复选框 "
-                      f"({int(box['width'])}x{int(box['height'])})", flush=True)
+                      f"({int(box['width'])}x{int(box['height'])}, "
+                      f"bright={bright})", flush=True)
                 return True
         except Exception as e:
             dbg.append(f"fe_err:{type(e).__name__}:{str(e)[:50]}")
@@ -259,41 +278,13 @@ def find_checkin_button(page):
 
 
 def click_turnstile_checkbox(page, timeout_s=25):
-    """检测 Turnstile 交互式复选框并点击。返回是否点击成功。
-    策略: 1) 主页 DOM 中 widget iframe 边界框坐标点击(最可靠)
-          2) CV 定位白色 widget 框坐标点击
-          3) 在嵌套 iframe 中找 input[type=checkbox]"""
+    """轮询点击 Turnstile 复选框(像素门控, 见 click_turnstile_by_iframe)"""
     deadline = time.time() + timeout_s
-    clicked = False
-    while time.time() < deadline and not clicked:
-        # 策略1: widget iframe 边界框定位
+    while time.time() < deadline:
         if click_turnstile_by_iframe(page):
-            clicked = True
-            break
-        # 策略2: CV 坐标定位
-        pt = find_white_widget_box(page)
-        if pt:
-            page.mouse.click(pt[0], pt[1], delay=80)
-            print("[debug] 已按CV坐标点击 Turnstile 复选框", flush=True)
-            clicked = True
-            break
-        # 策略2: 元素定位
-        for frame in page.frames:
-            if "challenges.cloudflare.com" not in frame.url:
-                continue
-            try:
-                box = frame.locator("input[type='checkbox']").first
-                if box.count() > 0 and box.is_visible() and box.is_enabled():
-                    box.click(timeout=3000)
-                    print("[debug] 已点击 Turnstile 复选框(元素定位)", flush=True)
-                    clicked = True
-                    break
-            except Exception:
-                pass
-        if clicked:
-            break
+            return True
         page.wait_for_timeout(1000)
-    return clicked
+    return False
 
 
 def checkin_one(email, cookie, user_agent):
@@ -362,7 +353,7 @@ def checkin_one(email, cookie, user_agent):
 
         try:
             page.goto(CHECKIN_PAGE, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(4000)  # 等待前端加载挑战
+            page.wait_for_timeout(8000)  # 等待前端加载挑战与 widget 初始化
         except Exception as e:
             print(f"打开签到页面失败: {e}")
             page.screenshot(path=f"debug-{email}.png", full_page=True)
@@ -383,6 +374,19 @@ def checkin_one(email, cookie, user_agent):
                           "但页面存在 Turnstile widget, 按需要验证处理")
             except Exception:
                 pass
+        if ts_needed:
+            # 该 IP 被判为高风险时, Cloudflare 需要交互验证。
+            # 前台 pow 约 90-240s 后 widget 才进入交互态; 挑战 nonce ttl=300s。
+            # 预算 240s: 大部分时间花在等 widget 就绪。
+            # 像素门控: 交互态才点击, 过早点击会把 widget 点崩(报加载失败)。
+            print("[debug] 驱动 Turnstile 验证 (最多240s)...")
+            if drive_turnstile(page, budget_s=240):
+                print("[debug] 复选框已点击，等待令牌验证完成 (15s)...")
+                page.wait_for_timeout(15000)
+            else:
+                print("[debug] 240s 内未点到复选框，将直接点击签到")
+                _dump_turnstile_debug(page)
+
         # 找签到/验证按钮 (新版 Points 页为 "Verification required")
         btn = None
         for attempt in range(6):
@@ -402,42 +406,6 @@ def checkin_one(email, cookie, user_agent):
             btn.scroll_into_view_if_needed(timeout=5000)
         except Exception:
             pass
-        # 预点击一次按钮: 新版前端可能由此渲染/弹出 Turnstile widget。
-        # 用裸鼠标坐标点击, 绕过 Playwright actionability 检查
-        # (部分 UI 库用 aria-disabled 而非 disabled, is_enabled 不可靠)
-        try:
-            box = btn.bounding_box()
-            if box and box["width"] > 0:
-                page.mouse.click(box["x"] + box["width"] / 2,
-                                 box["y"] + box["height"] / 2, delay=80)
-                print("[debug] 已预点击验证按钮，等待 Turnstile 渲染 (3s)...")
-                page.wait_for_timeout(3000)
-        except Exception:
-            pass
-        if not ts_needed:
-            # 预点击后 widget 可能刚渲染, 重新探测
-            try:
-                if page.locator(
-                        "iframe[src*='challenges.cloudflare.com']").count() > 0:
-                    ts_needed = True
-                    print("[debug] 预点击后检测到 Turnstile widget, "
-                          "按需要验证处理")
-            except Exception:
-                pass
-
-        if ts_needed:
-            # 该 IP 被判为高风险时, Cloudflare 需要交互验证。
-            # 前台 pow 约 150s 后 widget 才挂载; 挑战 nonce ttl=300s。
-            # 预算 240s: 大部分时间花在等 widget 挂载。
-            print("[debug] 等待 Turnstile 复选框出现(最多240s)...")
-            t0 = time.time()
-            if click_turnstile_checkbox(page, timeout_s=240):
-                print(f"[debug] 复选框于 {int(time.time()-t0)}s 时出现，"
-                      "等待令牌验证完成 (15s)...")
-                page.wait_for_timeout(15000)
-            else:
-                print("[debug] 240s 内复选框未出现，将直接点击签到")
-                _dump_turnstile_debug(page)
 
         # 主点击: 优先常规点击, is_enabled=False 时也用裸鼠标点击兜底
         clicked_text = None
@@ -464,43 +432,41 @@ def checkin_one(email, cookie, user_agent):
             print("[warn] 签到按钮持续不可点击，可能今日已完成或验证未通过，"
                   "继续等待 API 结果")
 
-        # 等待签到 API 返回；期间若出现 Turnstile 复选框则立即点击。
-        # 前端在需要交互时最多等待 90s 才提交。
-        # 验证通过后按钮文字/状态可能变化，检测到变化时补充点击。
-        deadline = time.time() + 100
+        # 等待签到 API 返回; 期间持续: Retry 重置 / widget 补点(像素门控) /
+        # 按钮周期补点。pow 完成可能很晚, 预算给到 200s。
+        deadline = time.time() + 200
         ts_clicked = not ts_needed
-        next_btn_scan = time.time() + 8
-        clicked_after_ts = False
+        next_btn_click = 0
+        next_retry_scan = time.time() + 5
         while time.time() < deadline and not checkin_results:
+            now = time.time()
             if not ts_clicked:
                 if click_turnstile_checkbox(page, timeout_s=3):
                     ts_clicked = True
-            if time.time() >= next_btn_scan:
-                next_btn_scan = time.time() + 8
+            if now >= next_retry_scan:
+                next_retry_scan = now + 5
+                if click_retry_button(page):
+                    print("[debug] 等待中: 验证组件报错, 已 Retry 重置",
+                          flush=True)
+                    ts_clicked = False
+            if now >= next_btn_click:
+                next_btn_click = now + 20
                 try:
                     b2 = find_checkin_button(page)
                     if b2 is not None and b2.is_visible():
-                        txt = (b2.inner_text() or "").strip()
-                        need_click = (txt and txt != clicked_text) or \
-                            (ts_clicked and not clicked_after_ts)
-                        if need_click:
-                            box = b2.bounding_box()
-                            if box and box["width"] > 0:
-                                page.mouse.click(
-                                    box["x"] + box["width"] / 2,
-                                    box["y"] + box["height"] / 2, delay=80)
-                                if txt != clicked_text:
-                                    print(f"[debug] 按钮文字变化，补充点击: "
-                                          f"{txt[:40]!r}")
-                                else:
-                                    clicked_after_ts = True
-                                    print(f"[debug] 验证通过后补充点击: "
-                                          f"{txt[:40]!r}")
+                        box = b2.bounding_box()
+                        if box and box["width"] > 0:
+                            txt = (b2.inner_text() or "").strip()
+                            page.mouse.click(
+                                box["x"] + box["width"] / 2,
+                                box["y"] + box["height"] / 2, delay=80)
+                            if txt != clicked_text:
+                                print(f"[debug] 等待中点击按钮({txt[:40]!r})")
                                 clicked_text = txt
                 except Exception:
                     pass
             page.wait_for_timeout(500)
-        if not ts_clicked:
+        if not ts_clicked and ts_needed:
             print("[debug] 等待期间未点击到 Turnstile 复选框")
 
         # 多等一会儿让结算消息渲染
