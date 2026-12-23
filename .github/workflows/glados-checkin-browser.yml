@@ -14,6 +14,8 @@ on:
         type: choice
         options:
           - macos-latest
+          - macos-15
+          - macos-13
           - ubuntu-latest
 
 jobs:

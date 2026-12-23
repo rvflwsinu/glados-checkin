@@ -45,15 +45,6 @@ def translate_result(data):
     return f"签到失败 (code={code}): {message or data} ❓"
 
 
-def build_macos_ua(browser_version):
-    """用真实浏览器版本构造 macOS Chrome UA，与登录设备保持一致"""
-    major = browser_version.split(".")[0]
-    return (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
-    )
-
-
 def _dump_turnstile_debug(page):
     """打印所有 frame 及可能的复选框元素，用于定位选择器问题"""
     print("[debug] frame 结构:")
@@ -364,25 +355,36 @@ def checkin_one(email, cookie, user_agent):
     checkin_results = []
     page_errors = []
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=HEADLESS,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-        )
+    try:
+        from playwright_stealth import Stealth
+        _pw_cm = Stealth().use_sync(sync_playwright())
+        print("[debug] stealth 反检测已启用")
+    except Exception as e:
+        print(f"[debug] stealth 不可用: {e}")
+        _pw_cm = sync_playwright()
+    with _pw_cm as p:
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ]
+        browser = None
+        try:
+            # 真实 Chrome 指纹一致性最好, Cloudflare 通过率远高于裸 Chromium
+            browser = p.chromium.launch(
+                headless=HEADLESS, channel="chrome", args=launch_args)
+            print("[debug] 浏览器: Google Chrome (真实指纹)")
+        except Exception as e:
+            print(f"[debug] Chrome 不可用 ({type(e).__name__}), 回退 Chromium")
+        if browser is None:
+            browser = p.chromium.launch(headless=HEADLESS, args=launch_args)
+            print("[debug] 浏览器: Playwright Chromium")
+        # 默认使用真实 UA (与平台一致); GLADOS_UA 仅作显式覆盖
         context = browser.new_context(
-            user_agent=user_agent or build_macos_ua(browser.version),
+            user_agent=user_agent or None,
             locale="zh-CN",
             timezone_id="Asia/Shanghai",
             viewport={"width": 1366, "height": 900},
-        )
-        # 隐藏 webdriver 标记, 并统一平台指纹与登录设备 (Mac) 一致
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            "Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'});"
         )
         context.add_cookies(parse_cookies(cookie))
         page = context.new_page()
